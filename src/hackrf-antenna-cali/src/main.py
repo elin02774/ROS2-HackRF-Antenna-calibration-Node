@@ -2,6 +2,7 @@
 
 import json
 import math
+from signal import default_int_handler, SIGHUP, signal as set_signal, SIGTERM
 import threading
 import time
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ import numpy as np
 from pyhackrf2 import HackRF
 import rclpy
 import rclpy.node
+from rclpy.signals import SignalHandlerOptions
 from scipy import signal
 from tf2_ros import Buffer, TransformException, TransformListener
 
@@ -18,6 +20,8 @@ SAMPLE_RATE = 8e6
 MEASURE_SECONDS = 3.0
 LNA_GAIN = 40
 VGA_GAIN = 24
+MIN_SPEED_W = 0.15
+YAW_TOLERANCE = math.radians(1.0)
 
 sos_filter = signal.butter(
     5,
@@ -34,7 +38,7 @@ def open_hackrf(frequency, lna_gain, vga_gain) -> HackRF:
     hackrf.center_freq = frequency - 2.0e6
     hackrf.lna_gain = lna_gain
     hackrf.vga_gain = vga_gain
-    hackrf.amplifier_enable = False
+    hackrf.amplifier_on = False
     return hackrf
 
 
@@ -149,10 +153,23 @@ class AntennaCalibrationNode(rclpy.node.Node):
                 target_frame,
                 source_frame,
                 rclpy.time.Time(),
+                timeout=rclpy.duration.Duration(seconds=5.0),
             )
             return trans.transform
         except TransformException:
             return None
+
+    def get_base_yaw(self) -> float:
+        target_link = (
+            self.get_parameter('target_link').get_parameter_value().string_value
+        )
+        base_link = (
+            self.get_parameter('base_link').get_parameter_value().string_value
+        )
+        base_tf = self.get_transform(target_link, base_link)
+        if base_tf is None:
+            raise RuntimeError(f'No TF between {target_link} and {base_link}')
+        return self.quat_to_yaw(base_tf.rotation)
 
     @staticmethod
     def compensate_offset(avg_rssi, ant_tf, beacon_xy, ref_distance):
@@ -224,19 +241,31 @@ class AntennaCalibrationNode(rclpy.node.Node):
             raise ValueError('speed_w must be greater than zero')
 
         twist_msg = Twist()
-        twist_msg.angular.z = speed_w if angle_rad > 0 else -speed_w
-        duration = abs(angle_rad) / speed_w
+        direction = math.copysign(1.0, angle_rad)
+        remaining = abs(angle_rad)
+        yaw = self.get_base_yaw()
         end_time = self.get_clock().now() + rclpy.duration.Duration(
-            seconds=duration
+            seconds=3.0 * remaining / speed_w + 5.0
         )
 
-        while self.get_clock().now() < end_time:
+        try:
+            while remaining > YAW_TOLERANCE:
+                if self.get_clock().now() > end_time:
+                    raise RuntimeError('Rotation timed out, check cmd_vel and odometry')
+                twist_msg.angular.z = direction * min(
+                    speed_w, max(2.0 * remaining, MIN_SPEED_W)
+                )
+                self.cmd_pub.publish(twist_msg)
+                time.sleep(0.05)
+                last_yaw = yaw
+                yaw = self.get_base_yaw()
+                remaining -= direction * math.remainder(
+                    yaw - last_yaw, 2.0 * math.pi
+                )
+        finally:
+            twist_msg.angular.z = 0.0
             self.cmd_pub.publish(twist_msg)
-            time.sleep(0.05)
-
-        twist_msg.angular.z = 0.0
-        self.cmd_pub.publish(twist_msg)
-        time.sleep(0.3)
+            time.sleep(0.3)
 
     def run_calibration(self):
         out_file = (
@@ -280,6 +309,8 @@ class AntennaCalibrationNode(rclpy.node.Node):
         start_tf = self.get_transform(target_link, base_link)
         if start_tf is None:
             raise RuntimeError(f'No TF between {target_link} and {base_link}')
+        if self.get_transform(target_link, antenna_link) is None:
+            raise RuntimeError(f'No TF between {target_link} and {antenna_link}')
 
         start_yaw = self.quat_to_yaw(start_tf.rotation)
         beacon_xy = (
@@ -317,7 +348,16 @@ class AntennaCalibrationNode(rclpy.node.Node):
                     LNA_GAIN,
                     VGA_GAIN,
                 )
-                self.rotate(math.radians(step), speed_w=0.5)
+                self.get_logger().info(
+                    f'Step {i + 1}/{sample_count}: '
+                    f'RSSI: {rssi.avg}, '
+                    f'Valid: {rssi.vld}'
+                )
+                target_yaw = start_yaw + math.radians((i + 1) * step)
+                self.rotate(
+                    math.remainder(target_yaw - self.get_base_yaw(), 2.0 * math.pi),
+                    speed_w=0.5,
+                )
 
             rssi = read_rssi(hackrf, rssi_threshold)
             self.get_logger().info(
@@ -328,18 +368,23 @@ class AntennaCalibrationNode(rclpy.node.Node):
                 f'SNR: {rssi.ratio}'
             )
         finally:
-            hackrf.close()
+            if not hasattr(hackrf, 'device_opened'):
+                hackrf.close()
             hackrf._device_opened = False
 
 
 def main():
-    rclpy.init()
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+    set_signal(SIGTERM, default_int_handler)
+    set_signal(SIGHUP, default_int_handler)
     node = AntennaCalibrationNode()
     spin_thread = threading.Thread(target=rclpy.spin, args=(node,), daemon=True)
     spin_thread.start()
     try:
         time.sleep(1.0)
         node.run_calibration()
+    except KeyboardInterrupt:
+        pass
     finally:
         rclpy.shutdown()
         spin_thread.join(timeout=1.0)
